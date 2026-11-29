@@ -6,7 +6,7 @@
 <link rel="icon" type="image/svg+xml" href="images/icon.svg">
 <link rel="icon" type="image/png" href="images/icon.png">
 <link rel="apple-touch-icon" href="images/icon.png">
-<script>try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
+<script>try{var t=localStorage.getItem("theme");document.documentElement.setAttribute("data-theme",t==="dark"?"dark":"light")}catch(e){}</script>
 <title>tetron-bmctui: your server's BMC in the terminal</title>
 <meta name="description" content="A terminal UI for server BMCs: serial console, power control, sensors and event log over IPMI. Open source, for Linux.">
 <style>
