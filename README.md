@@ -146,7 +146,7 @@ You can click screens, host tabs, rows, buttons and key hints. The mouse wheel s
 | `?` | help |
 | `q` | quit |
 
-In a narrow terminal one pane is shown at a time. Open the screen list with `[menu]` or `Tab`.
+In a narrow terminal one pane is shown at a time. Open the screen list with `[menu]` or `Tab`. Buttons and key hints continue in a second row if needed. `+3 more` at the end means that three keys do not fit; a click on it opens the help.
 
 ## Refreshing
 

@@ -3241,6 +3241,35 @@ mod tests {
         }
     }
 
+    /// In every size each key hint and host button is there, or a sign that
+    /// some are missing.
+    #[test]
+    fn nothing_is_left_out_without_a_sign() {
+        let mut a = app(120, 28);
+        for s in NAV {
+            a.switch(s);
+            for w in 40..140 {
+                for h in [12, 15, 16, 28] {
+                    let c = ui::draw(&mut a, w, h);
+                    let text: String = (0..h).map(|y| c.row(y) + "\n").collect();
+                    let keys: String = (h - 2..h).map(|y| c.row(y) + "\n").collect();
+                    assert!(keys.contains("d details") || keys.contains(" more"), "{s:?} {w}x{h}\n{text}");
+                    if s == Screen::Hosts {
+                        assert!(text.contains("[ Add host ]") && text.contains("[ Change BMC password ]"), "{w}x{h}\n{text}");
+                    }
+                    // All that can be clicked is inside the window.
+                    assert!(a.hits.iter().all(|(r, _)| r.x + r.w <= w && r.y + r.h <= h), "{s:?} {w}x{h}\n{text}");
+                }
+            }
+        }
+        // "more" opens the help, also while keys go to the host.
+        let rx = with_console(&mut a, b"");
+        let c = ui::draw(&mut a, 40, 12);
+        let x = c.row(11).find(" more").unwrap_or_else(|| panic!("{}", c.row(11)));
+        a.mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x as u16, row: 11, modifiers: KeyModifiers::NONE });
+        assert!(matches!(a.mode, Mode::Help) && rx.try_recv().is_err());
+    }
+
     #[test]
     fn wheel_scrolls_without_moving_the_selection() {
         let mut a = app(120, 28);

@@ -37,7 +37,8 @@ pub struct Layout {
 /// Decide which panes are visible and where. `nav_open` only matters on a
 /// narrow terminal, where the navigation is an overlay on top of the others.
 pub fn layout(w: usize, h: usize, details: bool, nav_open: bool) -> Layout {
-    // Row 0 is the host bar, the last two rows are status and key hints.
+    // Row 0 is the host bar, the last two rows are status and key hints. The
+    // caller gives a smaller `h` if the key hints take two rows.
     let (top, height) = (1, h.saturating_sub(3));
     let mut l = Layout::default();
     if w >= MEDIUM {
@@ -89,6 +90,50 @@ fn button(app: &mut App, c: &mut Canvas, x: usize, y: usize, label: &str, hit: H
         app.hits.push((Rect::new(x, y, w, 1), hit));
     }
     x + w
+}
+
+/// Row and column of each label, and of the "more" label if there is one.
+type Places = (Vec<(usize, usize)>, Option<(usize, usize)>);
+
+/// Places for labels of these sizes, row by row: a label that does not fit
+/// starts a new row. If they need more than `max` rows, the last ones are left
+/// out and the second value is the place of a "more" label, whose size depends
+/// on how many are missing. So nothing is ever left out without a sign.
+/// The same function is in tetron-amttui.
+fn flow(sizes: &[usize], gap: usize, width: usize, max: usize, more: impl Fn(usize) -> usize) -> Places {
+    let place = |sizes: &[usize]| {
+        let (mut row, mut x) = (0, 0);
+        let mut out = vec![];
+        for n in sizes {
+            if x > 0 && x + n > width {
+                (row, x) = (row + 1, 0);
+            }
+            out.push((row, x));
+            x += n + gap;
+        }
+        out
+    };
+    let all = place(sizes);
+    if all.last().is_none_or(|(row, _)| *row < max) {
+        return (all, None);
+    }
+    // As many as possible, so that "more" still fits behind them.
+    for n in (0..sizes.len()).rev() {
+        let mut some = sizes[..n].to_vec();
+        some.push(more(sizes.len() - n));
+        let mut at = place(&some);
+        if let Some(last) = at.pop()
+            && (last.0 < max || n == 0)
+        {
+            return (at, Some(last));
+        }
+    }
+    (vec![], None)
+}
+
+/// How many rows the labels at these places take.
+fn rows_of((at, more): &Places) -> usize {
+    more.or(at.last().copied()).map_or(0, |(row, _)| row + 1)
 }
 
 const POWER_BUTTON: &str = "[ Power ]";
@@ -191,13 +236,13 @@ fn draw_nav(app: &mut App, c: &mut Canvas, r: Rect) {
     }
 }
 
-/// The actions of the host list. Connect comes first, then what can be done
-/// with the list. `end` is the first column the buttons must not reach.
-fn host_buttons(app: &mut App, c: &mut Canvas, x: usize, y: usize, end: usize) {
-    let first_x = x;
+/// The actions of the host list for a pane of this width, with their places.
+/// Connect comes first, then what can be done with the list. They take as many
+/// rows as they need.
+fn host_buttons(app: &App, width: usize) -> Vec<((usize, usize), String, Hit, Kind)> {
+    let add = ("[ Add host ]".to_string(), Hit::AddHost, Kind::Head);
     let Some(i) = app.selected_host() else {
-        button(app, c, x, y, "[ Add host ]", Hit::AddHost, Kind::Head);
-        return;
+        return vec![((0, 0), add.0, add.1, add.2)];
     };
     let listed = app.hosts[i].name.is_some();
     let in_use = i == app.current && app.chosen;
@@ -207,28 +252,29 @@ fn host_buttons(app: &mut App, c: &mut Canvas, x: usize, y: usize, end: usize) {
     } else {
         app.hosts[i].host.is_some().then_some(("[ Save host ]", Hit::SaveToList))
     };
-    let rest = "[ Add host ]".len() + 1 + second.map_or(0, |(l, _)| l.len() + 1);
-    // The name is on the button when everything still fits.
+    let rest = add.0.len() + 1 + second.map_or(0, |(l, _)| l.len() + 1);
+    // The name is on the button when everything still fits in one row.
     let named = format!("[ Connect to {} ]", app.hosts[i].label());
     let label = if in_use {
-        "[ In use ]"
-    } else if x + named.len() + rest < end {
-        &named
+        "[ In use ]".to_string()
+    } else if named.len() + rest < width {
+        named
     } else {
-        "[ Connect ]"
+        "[ Connect ]".to_string()
     };
-    let kind = if in_use { Kind::Dim } else { Kind::Sel };
-    let mut x = button(app, c, x, y, label, Hit::UseHost, kind) + 1;
-    x = button(app, c, x, y, "[ Add host ]", Hit::AddHost, Kind::Head) + 1;
-    if let Some((label, hit)) = second {
-        button(app, c, x, y, label, hit, Kind::Head);
-    }
+    let mut list = vec![(label, Hit::UseHost, if in_use { Kind::Dim } else { Kind::Sel }), add];
+    list.extend(second.map(|(l, hit)| (l.to_string(), hit, Kind::Head)));
+    let sizes: Vec<usize> = list.iter().map(|b| b.0.len()).collect();
+    let places = flow(&sizes, 1, width, usize::MAX, |_| 0);
+    let below = rows_of(&places);
+    let mut out: Vec<_> = places.0.into_iter().zip(list).map(|(at, (label, hit, kind))| (at, label, hit, kind)).collect();
     // On a row of its own, away from the buttons that only change this
     // computer. It acts on the BMC, so only for the host in use.
     if in_use {
         let kind = if app.unlocked { Kind::Warn } else { Kind::Head };
-        button(app, c, first_x, y + 1, "[ Change BMC password ]", Hit::ChangeBmcPassword, kind);
+        out.push(((below, 0), "[ Change BMC password ]".into(), Hit::ChangeBmcPassword, kind));
     }
+    out
 }
 
 /// Draw the emulator cells into `a`. When the area is smaller than the
@@ -399,9 +445,11 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
         button(app, c, corner, r.y, label, Hit::Live, if app.live { Kind::Sel } else { Kind::Head });
     }
     let mut a = inner(r);
-    // The host list keeps its last two rows for its buttons.
-    let buttons_row = (app.screen == Screen::Hosts && a.h > 2).then(|| {
-        a.h -= 2;
+    // The host list keeps its last rows for its buttons, two or more.
+    let buttons = if app.screen == Screen::Hosts { host_buttons(app, a.w - 1) } else { vec![] };
+    let below = buttons.last().map_or(0, |b| b.0.0 + 1).max(2);
+    let buttons_row = (!buttons.is_empty() && a.h > below).then(|| {
+        a.h -= below;
         a.y + a.h
     });
     app.view_rows = a.h.max(1);
@@ -421,7 +469,9 @@ fn draw_main(app: &mut App, c: &mut Canvas, r: Rect) {
     if let Some(last) = buttons_row {
         // Right below the list when it is short, else in the last row.
         let y = last.min(a.y + lines.len().saturating_sub(app.scroll) + 1);
-        host_buttons(app, c, a.x + 1, y, a.x + a.w);
+        for ((row, x), label, hit, kind) in &buttons {
+            button(app, c, a.x + 1 + x, y + row, label, *hit, *kind);
+        }
     }
     // Show that there is more above or below.
     if app.scroll > 0 {
@@ -471,31 +521,26 @@ fn status_line(app: &App, c: &mut Canvas, y: usize) {
     c.text(x, y, c.w.saturating_sub(x), &rest, if app.unlocked { Kind::Warn } else { Kind::Normal });
 }
 
-/// Bottom row: key hints. Each one can be clicked.
-fn key_hints(app: &mut App, c: &mut Canvas, y: usize) {
+/// The key hints for the bottom rows. The ones with a hit can be clicked.
+fn key_hints(app: &App) -> Vec<(String, Option<Hit>)> {
     // While keys go to the host, only commands behind the prefix work.
     if app.screen == Screen::Console && (app.typing() || app.prefix_pending || app.scroll_mode) {
-        let lead = if app.scroll_mode {
-            "arrows PgUp PgDn Home scroll, other keys return".to_string()
-        } else {
-            format!("{} then:", app.prefix_name())
-        };
-        c.text(1, y, c.w.saturating_sub(1), &lead, Kind::Dim);
-        let mut x = lead.len() + 3;
-        if !app.scroll_mode {
-            for (label, cmd) in [(". disconnect", '.'), ("z zoom", 'z'), ("[ scroll", '['), ("p power", 'p'), ("? help", '?'), ("Tab pane", '\t')] {
-                x = button(app, c, x, y, label, Hit::Command(cmd), Kind::Dim) + 2;
-            }
+        if app.scroll_mode {
+            return vec![("arrows PgUp PgDn Home scroll, other keys return".into(), None)];
         }
-        return;
+        let mut hints = vec![(format!("{} then:", app.prefix_name()), None)];
+        for (label, cmd) in [(". disconnect", '.'), ("z zoom", 'z'), ("[ scroll", '['), ("p power", 'p'), ("? help", '?'), ("Tab pane", '\t')] {
+            hints.push((label.into(), Some(Hit::Command(cmd))));
+        }
+        return hints;
     }
     let mut hints = vec![];
     if app.filtering {
         hints.push(("Enter keep filter", KeyCode::Enter));
         hints.push(("Esc clear", KeyCode::Esc));
     } else {
-        // Help and quit come first: on a narrow terminal the hints at the end
-        // are left out, and help lists all keys.
+        // Help and quit come first: in a small window the hints at the end are
+        // left out, and help lists all keys.
         hints.push(("? help", KeyCode::Char('?')));
         hints.push(("q quit", KeyCode::Char('q')));
         if app.screen == Screen::Hosts {
@@ -533,9 +578,35 @@ fn key_hints(app: &mut App, c: &mut Canvas, y: usize) {
             hints.push(("e export", KeyCode::Char('e')));
         }
     }
-    let mut x = 1;
-    for (label, code) in hints {
-        x = button(app, c, x, y, label, Hit::Key(code), Kind::Dim) + 2;
+    hints.into_iter().map(|(label, code)| (label.to_string(), Some(Hit::Key(code)))).collect()
+}
+
+fn more_keys(n: usize) -> String {
+    format!("+{n} more")
+}
+
+/// Where the key hints go in a window of this size. Two rows at most, and one
+/// in a short window and on the console, which need their lines for other
+/// things.
+fn key_places(app: &App, hints: &[(String, Option<Hit>)], w: usize, h: usize) -> Places {
+    let max = if h < 16 || app.screen == Screen::Console { 1 } else { 2 };
+    let sizes: Vec<usize> = hints.iter().map(|k| k.0.len()).collect();
+    flow(&sizes, 2, w - 1, max, |n| more_keys(n).len())
+}
+
+/// Draw the key hints from row `y` on. If some are left out, the last label
+/// says how many and opens the help, which lists all keys.
+fn draw_keys(app: &mut App, c: &mut Canvas, y: usize, hints: &[(String, Option<Hit>)], places: &Places) {
+    for ((row, x), (label, hit)) in places.0.iter().zip(hints) {
+        match hit {
+            Some(hit) => drop(button(app, c, 1 + x, y + row, label, *hit, Kind::Dim)),
+            None => c.text(1 + x, y + row, c.w.saturating_sub(1 + x), label, Kind::Dim),
+        }
+    }
+    if let Some((row, x)) = places.1 {
+        // While keys go to the host, help is a command like the others.
+        let hit = if app.typing() || app.prefix_pending { Hit::Command('?') } else { Hit::Key(KeyCode::Char('?')) };
+        button(app, c, 1 + x, y + row, &more_keys(hints.len() - places.0.len()), hit, Kind::Head);
     }
 }
 
@@ -911,7 +982,11 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
         dialog(app, &mut c);
         return c;
     }
-    let l = layout(w, h, app.details_visible(), app.focus == Pane::Nav);
+    let hints = key_hints(app);
+    let places = key_places(app, &hints, w, h);
+    let keys = rows_of(&places).max(1);
+    // `layout` counts with one row of key hints.
+    let l = layout(w, h + 1 - keys, app.details_visible(), app.focus == Pane::Nav);
     host_bar(app, &mut c);
     // Right to left, so the shared border column belongs to the pane on the
     // right of it, and the navigation overlay is drawn last.
@@ -933,8 +1008,8 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
         }
         draw_nav(app, &mut c, r);
     }
-    status_line(app, &mut c, h - 2);
-    key_hints(app, &mut c, h - 1);
+    status_line(app, &mut c, h - 1 - keys);
+    draw_keys(app, &mut c, h - keys, &hints, &places);
     dialog(app, &mut c);
     c
 }
@@ -942,6 +1017,17 @@ pub fn draw(app: &mut App, w: usize, h: usize) -> Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_flow_into_rows() {
+        let more = |n: usize| more_keys(n).len();
+        assert_eq!(flow(&[5, 5, 5], 1, 20, 1, more), (vec![(0, 0), (0, 6), (0, 12)], None));
+        assert_eq!(flow(&[5, 5, 5], 1, 11, 2, more), (vec![(0, 0), (0, 6), (1, 0)], None));
+        // Only one row: a label goes, so that "+2 more" fits.
+        assert_eq!(flow(&[5, 5, 5], 1, 14, 1, more), (vec![(0, 0)], Some((0, 6))));
+        assert_eq!(flow(&[5, 5], 1, 8, 1, more), (vec![], Some((0, 0))));
+        assert_eq!(flow(&[], 1, 8, 1, more), (vec![], None));
+    }
 
     #[test]
     fn width_rules() {
